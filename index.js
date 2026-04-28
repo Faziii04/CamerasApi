@@ -132,6 +132,12 @@ app.get('/api/frame/:cameraId', (req, res) => {
 
 // Stream video from a specific camera (MJPEG format)
 app.get('/api/stream/:cameraId', (req, res) => {
+res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('X-Accel-Buffering', 'no'); // This is the magic one for proxies!
+
   const { cameraId } = req.params;
   const camera = cameras[cameraId];
 

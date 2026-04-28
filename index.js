@@ -156,7 +156,7 @@ app.get('/api/stream/:cameraId', (req, res) => {
       res.write(camera.latestFrame);
       res.write('\r\n');
     }
-  }, 50); // ~20fps
+  }, 10); // ~20fps
 
   req.on('close', () => {
     clearInterval(frameInterval);

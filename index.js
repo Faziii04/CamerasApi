@@ -7,7 +7,6 @@ const app = express();
 const server = createServer(app);
 const wss = new WebSocketServer({ server, path: '/stream' });
 
-
 app.use(cors({
   origin: process.env.FRONTEND_URL || '*',
   methods: ['GET'],
@@ -15,65 +14,65 @@ app.use(cors({
 
 const HTTP_PORT = process.env.PORT || 3000;
 
-// Store camera data
-const cameras = {};    // cameraId -> { ws, latestFrame, timestamp }
+const cameras = {};     // cameraId -> { ws, latestFrame, timestamp, connected }
+const sseClients = {};  // cameraId -> Set of res objects
 
-// WebSocket server for camera connections
+function fanOutEvent(cameraId, payload) {
+  const clients = sseClients[cameraId];
+  if (!clients?.size) return;
+  const line = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of clients) res.write(line);
+}
+
+// ── WebSocket server ─────────────────────────────────────────────────────────
 wss.on('connection', (ws, req) => {
   let cameraId = null;
   const clientIP = req.socket.remoteAddress;
-  
+
   console.log(`🔌 New WebSocket connection from ${clientIP}`);
 
   ws.on('message', (data) => {
     console.log(`📨 Received data from ${clientIP}: ${Buffer.isBuffer(data) ? 'BINARY' : 'TEXT'} (${data.length} bytes)`);
-    
-    // Try to parse as JSON first (handle both string and binary JSON)
+
+    // Try to parse as JSON (registration or event message)
     let jsonMessage = null;
-    if (typeof data === 'string') {
-      try {
-        jsonMessage = JSON.parse(data);
-      } catch (e) {
-        // Not JSON string
-      }
-    } else if (Buffer.isBuffer(data)) {
-      // Try to parse binary data as JSON text (for registration messages)
-      try {
-        const text = data.toString('utf8');
-        jsonMessage = JSON.parse(text);
-      } catch (e) {
-        // Not JSON binary data
-      }
-    }
-    
-    // Handle JSON registration message
-    if (jsonMessage && jsonMessage.type === 'register' && jsonMessage.cameraId) {
+    try {
+      const text = Buffer.isBuffer(data) ? data.toString('utf8') : data;
+      jsonMessage = JSON.parse(text);
+    } catch (_) {}
+
+    // Handle registration
+    if (jsonMessage?.type === 'register' && jsonMessage.cameraId) {
       cameraId = jsonMessage.cameraId;
       cameras[cameraId] = {
         ws,
         latestFrame: null,
         timestamp: Date.now(),
-        connected: true
+        connected: true,
       };
       console.log(`✅ Camera registered: ${cameraId} from ${clientIP}`);
       return;
     }
-    
-    // Handle binary JPEG frames
+
+    // Handle event from ESP32 — fan out to SSE clients
+    if (jsonMessage?.type === 'event' && cameraId) {
+      console.log(`📣 Event from ${cameraId}:`, jsonMessage);
+      fanOutEvent(cameraId, jsonMessage);
+      return;
+    }
+
+    // Handle binary JPEG frame
     if (Buffer.isBuffer(data)) {
-      // Check if it's JPEG
       const isJpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
       console.log(`   → Binary data - JPEG: ${isJpeg ? 'YES' : 'NO'}`);
-      
+
       if (!cameraId && isJpeg) {
-        // Auto-register if first frame is JPEG but no ID received
-        console.log(`🔍 Auto-detecting camera from JPEG frame...`);
         cameraId = `cam_${clientIP.split(':').pop()}`;
         cameras[cameraId] = {
           ws,
           latestFrame: data,
           timestamp: Date.now(),
-          connected: true
+          connected: true,
         };
         console.log(`✅ Auto-registered camera: ${cameraId}`);
       } else if (cameraId && cameras[cameraId] && isJpeg) {
@@ -98,21 +97,49 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+// ── SSE endpoint for browser clients ────────────────────────────────────────
+app.get('/api/events/:cameraId', (req, res) => {
+  const { cameraId } = req.params;
 
-// Get list of connected cameras
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  if (!sseClients[cameraId]) sseClients[cameraId] = new Set();
+  sseClients[cameraId].add(res);
+  console.log(`📡 SSE client connected for ${cameraId} (total: ${sseClients[cameraId].size})`);
+
+  // Send an initial connection confirmation event
+  res.write(`data: ${JSON.stringify({ type: 'connected', cameraId })}\n\n`);
+
+  // Keep-alive ping every 20s — prevents proxies (Render, nginx) from dropping idle connections
+  const ping = setInterval(() => res.write(': ping\n\n'), 20_000);
+
+  req.on('close', () => {
+    clearInterval(ping);
+    sseClients[cameraId]?.delete(res);
+    console.log(`📡 SSE client disconnected from ${cameraId} (remaining: ${sseClients[cameraId]?.size ?? 0})`);
+  });
+});
+
+// ── REST endpoints ───────────────────────────────────────────────────────────
+
+// List all cameras
 app.get('/api/cameras', (req, res) => {
   const cameraList = Object.keys(cameras).map(id => ({
     id,
     connected: cameras[id].connected,
     hasFrame: !!cameras[id].latestFrame,
     frameSize: cameras[id].latestFrame?.length || 0,
-    lastUpdate: cameras[id].timestamp
+    lastUpdate: cameras[id].timestamp,
+    sseListeners: sseClients[id]?.size ?? 0,
   }));
-  
   res.json({ cameras: cameraList });
 });
 
-// Get latest frame from a specific camera
+// Get latest JPEG frame from a camera
 app.get('/api/frame/:cameraId', (req, res) => {
   const { cameraId } = req.params;
   const camera = cameras[cameraId];
@@ -120,7 +147,6 @@ app.get('/api/frame/:cameraId', (req, res) => {
   if (!camera) {
     return res.status(404).json({ error: `Camera ${cameraId} not found` });
   }
-
   if (!camera.latestFrame) {
     return res.status(404).json({ error: `No frame available from ${cameraId}` });
   }
@@ -130,14 +156,8 @@ app.get('/api/frame/:cameraId', (req, res) => {
   res.send(camera.latestFrame);
 });
 
-// Stream video from a specific camera (MJPEG format)
+// MJPEG stream from a camera
 app.get('/api/stream/:cameraId', (req, res) => {
-res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-  res.setHeader('X-Accel-Buffering', 'no'); // This is the magic one for proxies!
-
   const { cameraId } = req.params;
   const camera = cameras[cameraId];
 
@@ -146,23 +166,22 @@ res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
   }
 
   res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.setHeader('Connection', 'keep-alive');
 
-  let frameInterval = setInterval(() => {
+  const frameInterval = setInterval(() => {
     if (camera.latestFrame) {
-      const boundary = '--frame\r\n';
-      const contentType = 'Content-Type: image/jpeg\r\n';
-      const contentLength = `Content-Length: ${camera.latestFrame.length}\r\n`;
-      const timestamp = `X-Timestamp: ${camera.timestamp}\r\n\r\n`;
-
-      res.write(boundary);
-      res.write(contentType);
-      res.write(contentLength);
-      res.write(timestamp);
+      res.write('--frame\r\n');
+      res.write('Content-Type: image/jpeg\r\n');
+      res.write(`Content-Length: ${camera.latestFrame.length}\r\n`);
+      res.write(`X-Timestamp: ${camera.timestamp}\r\n\r\n`);
       res.write(camera.latestFrame);
       res.write('\r\n');
     }
-  }, 10); // ~20fps
+  }, 2); // ~20fps
 
   req.on('close', () => {
     clearInterval(frameInterval);
@@ -170,21 +189,24 @@ res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
   });
 });
 
-// Health check endpoint
+// Health check
 app.get('/api/health', (req, res) => {
-  res.json({ 
+  res.json({
     status: 'ok',
     timestamp: Date.now(),
-    connectedCameras: Object.values(cameras).filter(c => c.connected).length
+    connectedCameras: Object.values(cameras).filter(c => c.connected).length,
+    totalSseClients: Object.values(sseClients).reduce((sum, s) => sum + s.size, 0),
   });
 });
 
+// ── Start ────────────────────────────────────────────────────────────────────
 server.listen(HTTP_PORT, () => {
-  console.log(`✅ API Server running on http://localhost:${HTTP_PORT}`);
+  console.log(`✅ Server running on http://localhost:${HTTP_PORT}`);
   console.log(`✅ WebSocket: ws://localhost:${HTTP_PORT}/stream`);
   console.log(`\n📡 API Endpoints:`);
-  console.log(`   GET  /api/cameras         - List all cameras`);
-  console.log(`   GET  /api/frame/:id       - Get latest frame`);
-  console.log(`   GET  /api/stream/:id      - Stream video (MJPEG)`);
-  console.log(`   GET  /api/health         - Server health check`);
+  console.log(`   GET  /api/cameras           - List all cameras`);
+  console.log(`   GET  /api/frame/:id         - Get latest JPEG frame`);
+  console.log(`   GET  /api/stream/:id        - MJPEG video stream`);
+  console.log(`   GET  /api/events/:id        - SSE event stream (browser)`);
+  console.log(`   GET  /api/health            - Server health check`);
 });
